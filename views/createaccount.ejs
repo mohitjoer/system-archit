@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CJO</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            font-family: Arial, sans-serif;
+            background-image: url('./resource/background.png');
+            background-size: cover;
+            background-position: center;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        .form-container {
+            background-color: #242424;
+            padding: 20px;
+            border-radius: 8px;
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+            width: 300px;
+            color: white;
+            text-align: center;
+        }
+
+        .form-container img {
+            display: block;
+            margin: 0 auto 20px;
+            height: 200px;
+            width: 200px;
+        }
+
+        .form-container h1 {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+
+        .form-container label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+            text-align: left;
+        }
+
+        .form-container input {
+            width: 100%;
+            padding: 10px;
+            margin-bottom: 15px;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+            box-sizing: border-box;
+        }
+
+        button {
+            margin-top: 10px;
+            width: 80%;
+            padding: 10px;
+            background-image: linear-gradient(160deg, #26d8f4,aqua, #cbf1f7);
+            color: white;
+            border: none;
+            border-radius: 20px;
+            font-weight: 700;
+            font-size: 16px;
+            text-shadow: 0 0 6px black;
+        }
+
+        button:hover {
+            background-image: linear-gradient(160deg, #cbf1f7, aqua, #26d8f4);
+            box-shadow: 0 0 10px aqua;
+        }
+    </style>
+</head>
+<body>
+    <div class="form-container">
+        <img src="./resource/logo.png" alt="logo">
+        <h1>Create Account</h1>
+        <form action="/newuser" method="post">
+            <div>
+                <label for="username">Username</label>
+                <input type="text" name="input[username]" id="username" required>
+            </div>
+            <div>
+                <label for="mail">Email</label>
+                <input type="email" name="input[mail]" id="mail" required>
+            </div>
+            <div>
+                <label for="password">Password</label>
+                <input type="password" name="input[password]" id="password" required>
+            </div>
+            <button type="submit">Create Account</button>
+        </form>
+    </div>
+</body>
+</html>

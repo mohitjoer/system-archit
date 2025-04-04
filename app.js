@@ -28,6 +28,36 @@ app.get("/", (req, res) => {
     res.render("login.ejs");
 });
 
+
+app.post("/login", async (req, res) => {
+    const userInput = req.body.input;
+    const foundUser = await user.findOne({ mail: userInput.mail });
+    if (!foundUser) {
+        return res.redirect("/createaccount");
+    }else{
+            if (userInput.password === foundUser.password) {
+            res.redirect("/home");
+        }
+    }
+    
+});
+
+app.get("/createaccount", (req, res) => {
+    res.render("createaccount.ejs");
+});
+
+app.post("/newuser", async (req, res) => {
+    const userdat = new user(req.body.input);
+    userdat.save();
+    console.log(userdat);
+    res.redirect("/");
+});
+
+app.get("/home", (req, res) => {
+    res.render("home.ejs");
+});
+
+
 app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
 });
