@@ -4,15 +4,21 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CJO</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,100..1000;1,9..40,100..1000&family=Plus+Jakarta+Sans:ital,wght@0,200..800;1,200..800&family=Rubik:ital,wght@0,300..900;1,300..900&display=swap" rel="stylesheet">
     <style>
         body {
             margin: 0;
             padding: 0;
-            font-family: Arial, sans-serif;
+            font-family: "Plus Jakarta Sans", sans-serif;
+            font-optical-sizing: auto;
+            background-image: url('./resource/home-page.png');
+            background-size: cover;
         }
 
         .navbar {
-            background-color: grey;
+            background-color: rgb(83, 81, 81);
             padding: 10px 20px;
             display: flex;
             align-items: center;
@@ -29,13 +35,27 @@
 
         .navbar-brand img {
             margin-right: 10px;
-            height: 30px;
-            width: 30px;
+            height: 38px;
+            width: 40px;
         }
 
         .container-fluid {
             max-width: 1200px;
             margin: 0 auto;
+        }
+
+        /* title */
+        .title{
+            color: white; 
+            text-align: center;
+            margin-top: 20%;
+            font-size: 60px;
+        }
+
+        .title-p {
+            color: white;
+            text-align: center;
+            font-size: 30px;
         }
     </style>
 </head>
@@ -48,5 +68,8 @@
             </a>
         </div>
     </nav>
+    <div class="container-fluid">
+        <h1 class="title">Welcome to Codecraft With Jo</h1>
+        <p class="title-p">Official website</p>
 </body>
 </html>
