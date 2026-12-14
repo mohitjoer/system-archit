@@ -77,7 +77,8 @@ async def main() -> None:
             assert (await probe.get(f"{nginx_url}/metrics")).status_code == 403
             assert (await probe.get(f"{nginx_url}/health")).status_code == 200
             assert (await probe.get(f"{nginx_url}/")).status_code == 200
-            assert (await probe.get(f"{nginx_url}/api/jobs/open")).status_code == 200
+            assert (await probe.get(f"{nginx_url}/api/jobs/open")).status_code == 401
+            assert (await probe.get(f"{nginx_url}/api/sitemap-data")).status_code == 200
             assert (await probe.get(f"{nginx_url}/sitemap.xml")).status_code == 200
 
         await _check_postgres_indexes(database_url)

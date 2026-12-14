@@ -70,6 +70,9 @@ async def init_db() -> None:
     """Import every model and create missing tables + pg_trgm search indexes."""
     import_module("app.models.tables")
     async with engine.begin() as connection:
+        if connection.dialect.name == "postgresql":
+            # Serialize DDL across multi-worker pods booting simultaneously.
+            await connection.execute(text("SELECT pg_advisory_xact_lock(724910234)"))
         await connection.run_sync(Base.metadata.create_all)
         if connection.dialect.name == "postgresql":
             await connection.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))

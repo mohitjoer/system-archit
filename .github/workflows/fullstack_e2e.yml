@@ -125,7 +125,8 @@ jobs:
           curl -fsS http://127.0.0.1:8000/metrics | grep -q "freelancebase_http_requests_total"
           curl -fsS http://127.0.0.1/health
           curl -fsS http://127.0.0.1/ >/dev/null
-          curl -fsS http://127.0.0.1/api/jobs/open >/dev/null
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/api/jobs/open)" = "401" ]
+          curl -fsS http://127.0.0.1/api/sitemap-data >/dev/null
           curl -fsS http://127.0.0.1/sitemap.xml | grep -q "<urlset"
           echo "DOCKER_COMPOSE_NGINX_OK"
 

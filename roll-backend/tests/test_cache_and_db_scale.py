@@ -221,3 +221,33 @@ def test_keyset_cursor_pagination_sse_and_cdn_headers(test_db):
                     break
             assert any(l == "event: notifications" for l in lines)
             assert any('"unreadCount": 0' in l for l in lines)
+
+
+async def test_init_db_acquires_advisory_lock_for_postgres(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from app.core import db as app_db
+
+    events: list[str] = []
+
+    class FakeConn:
+        dialect = SimpleNamespace(name="postgresql")
+
+        async def execute(self, stmt):
+            events.append(f"exec:{stmt.text}")
+
+        async def run_sync(self, fn):
+            events.append(f"sync:{fn.__name__}")
+
+    class FakeEngine:
+        @asynccontextmanager
+        async def begin(self):
+            yield FakeConn()
+
+    monkeypatch.setattr(app_db, "engine", FakeEngine())
+    await app_db.init_db()
+
+    assert events[0].startswith("exec:SELECT pg_advisory_xact_lock(")
+    assert events[1] == "sync:create_all"
+    assert any("pg_trgm" in e for e in events[2:])
