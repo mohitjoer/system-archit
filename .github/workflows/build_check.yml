@@ -9,6 +9,7 @@ on:
     branches:
       - main
       - develop
+  workflow_dispatch:
 
 jobs:
   backend:
@@ -32,7 +33,17 @@ jobs:
           cache-dependency-glob: roll-backend/uv.lock
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --frozen
+
+      - name: Verify default PostgreSQL config & E2E script syntax
+        run: |
+          uv run python -m py_compile scripts/ci_e2e.py
+          uv run python -c "
+          from app.core.config import Settings
+          s = Settings(_env_file=None)
+          assert s.database_url.startswith('postgresql+asyncpg://'), s.database_url
+          print('DEFAULT_DB_OK:', s.database_url)
+          "
 
       - name: Run backend tests
         run: uv run pytest -v
@@ -54,8 +65,81 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Run budget check
+        run: bun run scripts/check-budget.ts
+
+      - name: TypeScript typecheck
+        run: bunx tsc --noEmit
+
       - name: Run build
         run: bun run build
 
       - name: Run lint
         run: bun run lint
+
+  infra-and-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose config (default + monitoring profile)
+        run: |
+          docker compose config --quiet
+          docker compose --profile monitoring config --quiet
+
+      - name: Set up Python for YAML & docs validation
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Validate Kubernetes, Monitoring, and Grafana configs
+        run: |
+          python3 - <<'EOF'
+          import glob, json, pathlib, yaml
+
+          root = pathlib.Path(".")
+          files = (
+              ["docker-compose.yml"]
+              + sorted(glob.glob("k8s/*.yaml"))
+              + sorted(glob.glob("monitoring/**/*.yml", recursive=True))
+          )
+          for path in files:
+              with open(path, encoding="utf-8") as fh:
+                  list(yaml.safe_load_all(fh))
+
+          for dash in sorted(glob.glob("monitoring/grafana/dashboards/*.json")):
+              json.loads(pathlib.Path(dash).read_text(encoding="utf-8"))
+
+          kustomization = yaml.safe_load((root / "k8s/kustomization.yaml").read_text(encoding="utf-8"))
+          for res in kustomization.get("resources", []):
+              assert (root / "k8s" / res).exists(), f"Missing kustomization resource: k8s/{res}"
+
+          print(f"YAML_AND_K8S_OK: {len(files)} files")
+          EOF
+
+      - name: Verify documentation links
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re
+
+          root = pathlib.Path(".")
+          md_files = [
+              root / "README.md",
+              root / "k8s/README.md",
+              root / "loadtest/README.md",
+              *sorted((root / "docs").glob("*.md")),
+          ]
+          missing = []
+          for f in md_files:
+              text = f.read_text(encoding="utf-8")
+              for target in re.findall(r"\[[^\]]+\]\((?!https?://|#|mailto:)([^)]+)\)", text):
+                  p = (f.parent / target.split("#")[0]).resolve()
+                  if not p.exists():
+                      missing.append((str(f), target))
+          assert not missing, f"Broken doc links: {missing}"
+          print(f"DOCS_LINKS_OK: {len(md_files)} files")
+          EOF

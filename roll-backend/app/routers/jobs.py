@@ -6,11 +6,13 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db import get_db
+from app.core.cache import cache, hash_query_params
+from app.core.config import get_settings
+from app.core.db import get_db, get_read_db
 from app.core.security import get_current_user_id
 from app.models import Job, Proposal, UserData
 from app.schemas.job import ConfirmCompletionRequest, JobCreateRequest, JobEditRequest
@@ -63,21 +65,43 @@ async def get_open_jobs(
     budget_type: str | None = Query(default=None, alias="budgetType"),
     sort: str = "newest",
     page: int = Query(default=1, ge=1),
-    db: AsyncSession = Depends(get_db),
+    cursor: str | None = None,
+    include_total: bool = Query(default=True, alias="includeTotal"),
+    db: AsyncSession = Depends(get_read_db),
     user_id: str = Depends(get_current_user_id),
 ) -> dict[str, Any]:
     del user_id  # Authentication is required; the listing itself is public data.
-    result = await query_open_jobs(
-        db,
-        search=search,
-        category=category,
+    settings = get_settings()
+    ver = await cache.get_version("open_jobs")
+    key_hash = hash_query_params(
+        search=(search or "").strip(),
+        category=(category or "").strip().lower(),
         min_budget=min_budget,
         max_budget=max_budget,
         budget_type=budget_type,
         sort=sort,
         page=page,
+        cursor=cursor or "",
+        include_total=include_total,
     )
-    return {"success": True, **result, "count": len(result["data"])}
+    cache_key = f"jobs:open:v{ver}:{key_hash}"
+
+    async def _load() -> dict[str, Any]:
+        result = await query_open_jobs(
+            db,
+            search=search,
+            category=category,
+            min_budget=min_budget,
+            max_budget=max_budget,
+            budget_type=budget_type,
+            sort=sort,
+            page=page,
+            cursor=cursor,
+            include_total=include_total,
+        )
+        return {"success": True, **result, "count": len(result["data"])}
+
+    return await cache.coalesce(cache_key, _load, settings.cache_ttl_jobs_seconds)
 
 
 @router.post("/api/job/create")
@@ -114,6 +138,9 @@ async def create_job(
     user.jobs_posted = [*(user.jobs_posted or []), job_id]
     db.add(job)
     await db.commit()
+    await cache.bump_version("open_jobs")
+    await cache.bump_version("sitemap")
+    await cache.delete(f"dashboard:{user_id}", f"profile:{user_id}", f"user:me:{user_id}")
     return {"success": True, "data": _job_api_dict(job)}
 
 
@@ -160,6 +187,9 @@ async def edit_job(
         job.budget_max = None
     job.updated_at = _now()
     await db.commit()
+    await cache.bump_version("open_jobs")
+    await cache.bump_version("sitemap")
+    await cache.delete(f"job:{job_id}", f"job:meta:{job_id}", f"dashboard:{user_id}")
     return {
         "success": True,
         "message": "Job updated successfully",
@@ -184,6 +214,16 @@ async def cancel_job(
     job.status = "cancelled"
     job.updated_at = _now()
     await db.commit()
+    await cache.bump_version("open_jobs")
+    await cache.bump_version("sitemap")
+    await cache.delete(
+        f"job:{job_id}",
+        f"job:meta:{job_id}",
+        f"dashboard:{job.client_id}",
+        f"profile:{job.client_id}",
+    )
+    if job.freelancer_id:
+        await cache.delete(f"dashboard:{job.freelancer_id}", f"profile:{job.freelancer_id}")
     return {
         "success": True,
         "message": "Job cancelled successfully",
@@ -197,7 +237,7 @@ async def _confirm_completion(
     db: AsyncSession,
     user_id: str,
 ) -> dict[str, Any]:
-    job = await db.get(Job, job_id)
+    job = await db.scalar(select(Job).where(Job.job_id == job_id).with_for_update())
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -224,10 +264,12 @@ async def _confirm_completion(
         accepted_proposals = list(
             (
                 await db.execute(
-                    select(Proposal).where(
+                    select(Proposal)
+                    .where(
                         Proposal.job_id == job_id,
                         Proposal.status == "accepted",
                     )
+                    .with_for_update()
                 )
             )
             .scalars()
@@ -247,7 +289,9 @@ async def _confirm_completion(
             participants = list(
                 (
                     await db.execute(
-                        select(UserData).where(UserData.user_id.in_(participant_ids))
+                        select(UserData)
+                        .where(UserData.user_id.in_(participant_ids))
+                        .with_for_update()
                     )
                 )
                 .scalars()
@@ -266,6 +310,12 @@ async def _confirm_completion(
                 participant.updated_at = now
 
     await db.commit()
+    await cache.bump_version("open_jobs")
+    await cache.bump_version("sitemap")
+    keys_to_clear = [f"job:{job_id}", f"job:meta:{job_id}", f"dashboard:{job.client_id}", f"profile:{job.client_id}", f"user:me:{job.client_id}"]
+    if job.freelancer_id:
+        keys_to_clear.extend([f"dashboard:{job.freelancer_id}", f"profile:{job.freelancer_id}", f"user:me:{job.freelancer_id}"])
+    await cache.delete(*keys_to_clear)
     return {
         "success": True,
         "message": f"Marked as complete by {body.role}",
@@ -296,17 +346,26 @@ async def confirm_job_completion_patch(
 @router.get("/api/job/{job_id}/meta")
 async def get_job_meta(
     job_id: str,
-    db: AsyncSession = Depends(get_db),
+    response: Response,
+    db: AsyncSession = Depends(get_read_db),
 ) -> dict[str, Any]:
-    job = await db.get(Job, job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return {
-        "title": job.title,
-        "description": job.description,
-        "category": job.category,
-        "budget": job.budget,
-    }
+    settings = get_settings()
+
+    async def _load() -> dict[str, Any]:
+        job = await db.get(Job, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {
+            "title": job.title,
+            "description": job.description,
+            "category": job.category,
+            "budget": job.budget,
+        }
+
+    response.headers["Cache-Control"] = "public, max-age=30, s-maxage=60, stale-while-revalidate=300"
+    return await cache.coalesce(
+        f"job:meta:{job_id}", _load, settings.cache_ttl_job_detail_seconds
+    )
 
 
 @router.get("/api/job/{job_id}/detail")
@@ -377,151 +436,179 @@ async def get_job_detail(
 
 @router.get("/api/dashboard")
 async def get_dashboard(
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_read_db),
     user_id: str = Depends(get_current_user_id),
 ) -> dict[str, Any]:
-    user = await db.get(UserData, user_id)
-    if user is None:
-        raise HTTPException(status_code=404, detail="Onboarding required")
+    settings = get_settings()
 
-    name = _person_name(user)
-    if user.role == "client":
-        jobs = list(
+    async def _load() -> dict[str, Any]:
+        user = await db.get(UserData, user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="Onboarding required")
+
+        name = _person_name(user)
+        if user.role == "client":
+            jobs = list(
+                (
+                    await db.execute(
+                        select(Job)
+                        .where(Job.client_id == user_id)
+                        .order_by(Job.created_at.desc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            client = {
+                "userId": user.user_id,
+                "name": name,
+                "role": user.role,
+                "image": user.user_image,
+                "bio": user.bio,
+                "companyName": user.company_name,
+                "companyWebsite": user.company_website,
+                "status": "active",
+            }
+            return {
+                "role": "client",
+                "client": client,
+                "jobs": [_job_api_dict(job) for job in jobs],
+            }
+
+        proposals = list(
             (
                 await db.execute(
-                    select(Job)
-                    .where(Job.client_id == user_id)
-                    .order_by(Job.created_at.desc())
+                    select(Proposal)
+                    .where(Proposal.freelancer_id == user_id)
+                    .order_by(Proposal.created_at.desc())
                 )
             )
             .scalars()
             .all()
         )
-        client = {
+        job_ids = list(dict.fromkeys(proposal.job_id for proposal in proposals))
+        jobs_by_id: dict[str, Job] = {}
+        if job_ids:
+            jobs = list(
+                (
+                    await db.execute(select(Job).where(Job.job_id.in_(job_ids)))
+                )
+                .scalars()
+                .all()
+            )
+            jobs_by_id = {job.job_id: job for job in jobs}
+
+        freelancer = {
             "userId": user.user_id,
             "name": name,
             "role": user.role,
             "image": user.user_image,
+            "projects_done": user.projects_done,
             "bio": user.bio,
-            "companyName": user.company_name,
-            "companyWebsite": user.company_website,
-            "status": "active",
+            "skills": user.skills or [],
+            "portfolio": user.portfolio or [],
+            "experienceLevel": user.experience_level,
+            "jobsInProgress": user.jobs_in_progress or [],
+            "jobsProposed": user.jobs_proposed or [],
+            "jobsFinished": user.jobs_finished or [],
         }
+        proposal_data = []
+        for proposal in proposals:
+            proposal_item = proposal.to_api_dict()
+            job = jobs_by_id.get(proposal.job_id)
+            proposal_item["job"] = _job_api_dict(job) if job else None
+            proposal_data.append(proposal_item)
         return {
-            "role": "client",
-            "client": client,
-            "jobs": [_job_api_dict(job) for job in jobs],
+            "role": "freelancer",
+            "freelancer": freelancer,
+            "proposals": proposal_data,
         }
 
-    proposals = list(
-        (
-            await db.execute(
-                select(Proposal)
-                .where(Proposal.freelancer_id == user_id)
-                .order_by(Proposal.created_at.desc())
-            )
-        )
-        .scalars()
-        .all()
+    return await cache.coalesce(
+        f"dashboard:{user_id}", _load, settings.cache_ttl_dashboard_seconds
     )
-    job_ids = list(dict.fromkeys(proposal.job_id for proposal in proposals))
-    jobs_by_id: dict[str, Job] = {}
-    if job_ids:
+
+
+@router.get("/api/sitemap-data")
+async def get_sitemap_data(
+    response: Response,
+    db: AsyncSession = Depends(get_read_db),
+) -> dict[str, Any]:
+    settings = get_settings()
+    ver = await cache.get_version("sitemap")
+
+    async def _load() -> dict[str, Any]:
         jobs = list(
             (
-                await db.execute(select(Job).where(Job.job_id.in_(job_ids)))
+                await db.execute(
+                    select(Job).where(Job.status == "open").order_by(Job.updated_at.desc())
+                )
             )
             .scalars()
             .all()
         )
-        jobs_by_id = {job.job_id: job for job in jobs}
-
-    freelancer = {
-        "userId": user.user_id,
-        "name": name,
-        "role": user.role,
-        "image": user.user_image,
-        "projects_done": user.projects_done,
-        "bio": user.bio,
-        "skills": user.skills or [],
-        "portfolio": user.portfolio or [],
-        "experienceLevel": user.experience_level,
-        "jobsInProgress": user.jobs_in_progress or [],
-        "jobsProposed": user.jobs_proposed or [],
-        "jobsFinished": user.jobs_finished or [],
-    }
-    proposal_data = []
-    for proposal in proposals:
-        proposal_item = proposal.to_api_dict()
-        job = jobs_by_id.get(proposal.job_id)
-        proposal_item["job"] = _job_api_dict(job) if job else None
-        proposal_data.append(proposal_item)
-    return {
-        "role": "freelancer",
-        "freelancer": freelancer,
-        "proposals": proposal_data,
-    }
-
-
-@router.get("/api/sitemap-data")
-async def get_sitemap_data(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    jobs = list(
-        (
-            await db.execute(
-                select(Job).where(Job.status == "open").order_by(Job.updated_at.desc())
+        freelancers = list(
+            (
+                await db.execute(
+                    select(UserData).where(UserData.role == "freelancer")
+                )
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
+        return {
+            "jobs": [
+                {
+                    "jobId": job.job_id,
+                    "updatedAt": job.updated_at.isoformat() if job.updated_at else None,
+                }
+                for job in jobs
+            ],
+            "freelancers": [
+                {
+                    "userId": freelancer.user_id,
+                    "updatedAt": (
+                        freelancer.updated_at.isoformat()
+                        if freelancer.updated_at
+                        else None
+                    ),
+                }
+                for freelancer in freelancers
+            ],
+        }
+
+    response.headers["Cache-Control"] = "public, max-age=30, s-maxage=60, stale-while-revalidate=300"
+    return await cache.coalesce(
+        f"sitemap:v{ver}", _load, settings.cache_ttl_sitemap_seconds
     )
-    freelancers = list(
-        (
-            await db.execute(
-                select(UserData).where(UserData.role == "freelancer")
-            )
-        )
-        .scalars()
-        .all()
-    )
-    return {
-        "jobs": [
-            {
-                "jobId": job.job_id,
-                "updatedAt": job.updated_at.isoformat() if job.updated_at else None,
-            }
-            for job in jobs
-        ],
-        "freelancers": [
-            {
-                "userId": freelancer.user_id,
-                "updatedAt": (
-                    freelancer.updated_at.isoformat() if freelancer.updated_at else None
-                ),
-            }
-            for freelancer in freelancers
-        ],
-    }
 
 
 @router.get("/api/job/{job_id}")
 async def get_job(
     job_id: str,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_read_db),
 ) -> dict[str, Any]:
     try:
         UUID(job_id)
     except (ValueError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid Job ID format") from exc
 
-    job = await db.get(Job, job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    settings = get_settings()
 
-    client = await db.get(UserData, job.client_id)
-    job_data = _job_api_dict(job)
-    job_data["client"] = (
-        {"name": _person_name(client), "image": client.user_image}
-        if client
-        else None
+    async def _load() -> dict[str, Any]:
+        job = await db.get(Job, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        client = await db.get(UserData, job.client_id)
+        job_data = _job_api_dict(job)
+        job_data["client"] = (
+            {"name": _person_name(client), "image": client.user_image}
+            if client
+            else None
+        )
+        return {"success": True, "data": job_data}
+
+    return await cache.coalesce(
+        f"job:{job_id}", _load, settings.cache_ttl_job_detail_seconds
     )
-    return {"success": True, "data": job_data}

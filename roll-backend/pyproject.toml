@@ -14,6 +14,9 @@ dependencies = [
   "pydantic[email]>=2.9.0",
   "pyjwt>=2.9.0",
   "bcrypt>=4.2.0",
+  "cryptography>=44.0.0",
+  "redis>=5.2.0",
+  "prometheus-client>=0.26.0",
 ]
 
 [dependency-groups]

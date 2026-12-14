@@ -1,0 +1,76 @@
+groups:
+  - name: freelancebase-core
+    rules:
+      - alert: BackendTargetDown
+        expr: up{job=~"roll-backend.*"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Backend metrics target down ({{ $labels.instance }})"
+          description: "Prometheus cannot scrape {{ $labels.job }} / {{ $labels.instance }} for 1 minute."
+
+      - alert: BackendHighErrorRate
+        expr: |
+          (
+            sum(rate(freelancebase_http_requests_total{status=~"5.."}[2m]))
+            /
+            clamp_min(sum(rate(freelancebase_http_requests_total[2m])), 0.001)
+          ) > 0.02
+          and sum(rate(freelancebase_http_requests_total[2m])) > 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Backend 5xx error rate above 2%"
+          description: "5xx errors exceeded 2% of total backend requests for 2 minutes."
+
+      - alert: BackendHighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(freelancebase_http_request_duration_seconds_bucket[3m])) by (le)
+          ) > 0.25
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Backend HTTP p95 latency above 250ms"
+          description: "95th percentile backend request latency exceeded 0.25s for 3 minutes."
+
+      - alert: CacheLowHitRatio
+        expr: |
+          (
+            sum(rate(freelancebase_cache_hits_total[5m]))
+            /
+            clamp_min(
+              sum(rate(freelancebase_cache_hits_total[5m])) + sum(rate(freelancebase_cache_misses_total[5m])),
+              0.001
+            )
+          ) < 0.5
+          and (sum(rate(freelancebase_cache_hits_total[5m])) + sum(rate(freelancebase_cache_misses_total[5m]))) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cache hit ratio below 50%"
+          description: "Cache hit ratio stayed below 50% over 5 minutes under active read load."
+
+      - alert: PostgresHighConnections
+        expr: sum(pg_stat_activity_count) by (instance) > 160
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL connections above 80% of 200"
+          description: "PostgreSQL active/idle connections on {{ $labels.instance }} exceeded 160."
+
+      - alert: RedisHighMemoryUsage
+        expr: |
+          redis_memory_used_bytes > 420000000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis memory usage above ~400 MiB"
+          description: "Redis memory is approaching the 512 MiB Kubernetes limit."

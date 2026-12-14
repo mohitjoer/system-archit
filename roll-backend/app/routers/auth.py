@@ -1,21 +1,23 @@
-"""Authentication routes (JWT + HTTP-only cookie)."""
+"""Authentication routes (JWT + HTTP-only cookie + encrypted email PII)."""
 
 from __future__ import annotations
 
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.db import get_db
+from app.core.encryption import blind_index, encrypt_field
 from app.core.security import (
+    auth_rate_limiter,
     create_access_token,
     get_optional_user,
-    hash_password,
-    verify_password,
+    hash_password_async,
+    verify_password_async,
 )
 from app.models.tables import AuthUser
 from app.schemas.auth import SignInRequest
@@ -46,10 +48,16 @@ class SignUpBody(BaseModel):
         return v
 
 
+def _client_key(request: Request, action: str) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    host = forwarded or (request.client.host if request.client else "unknown")
+    return f"auth:{action}:{host}"
+
+
 def _user_payload(user: AuthUser) -> dict:
     return {
         "id": str(user.user_id),
-        "email": user.email,
+        "email": user.decrypted_email,
         "name": user.name,
         "image": user.image,
     }
@@ -71,23 +79,36 @@ def _set_session_cookie(response: Response, token: str) -> None:
 @router.post("/sign-up", status_code=status.HTTP_201_CREATED)
 async def sign_up(
     body: SignUpBody,
+    request: Request,
     response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    email = body.email.lower().strip()
-    existing = await db.scalar(select(AuthUser).where(AuthUser.email == email))
+    settings = get_settings()
+    auth_rate_limiter.check(
+        _client_key(request, "sign-up"), settings.auth_rate_limit_per_minute
+    )
+
+    normalized_email = body.email.lower().strip()
+    email_idx = blind_index(normalized_email, context="email")
+    existing = await db.scalar(
+        select(AuthUser).where(
+            or_(AuthUser.email_hash == email_idx, AuthUser.email == normalized_email)
+        )
+    )
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists.",
         )
 
+    user_id = str(uuid4())
     user = AuthUser(
-        user_id=str(uuid4()),
-        email=email,
+        user_id=user_id,
+        email=encrypt_field(normalized_email, aad=f"user:{user_id}:email"),
+        email_hash=email_idx,
         name=body.name.strip(),
         image=None,
-        password_hash=hash_password(body.password),
+        password_hash=await hash_password_async(body.password),
     )
     db.add(user)
     await db.commit()
@@ -96,7 +117,7 @@ async def sign_up(
     token = create_access_token(
         {
             "id": user.user_id,
-            "email": user.email,
+            "email": normalized_email,
             "name": user.name,
             "image": user.image,
         }
@@ -108,12 +129,25 @@ async def sign_up(
 @router.post("/sign-in")
 async def sign_in(
     body: SignInRequest,
+    request: Request,
     response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    email = body.email.lower().strip()
-    user = await db.scalar(select(AuthUser).where(AuthUser.email == email))
-    if not user or not verify_password(body.password, user.password_hash or ""):
+    settings = get_settings()
+    auth_rate_limiter.check(
+        _client_key(request, "sign-in"), settings.auth_rate_limit_per_minute
+    )
+
+    normalized_email = body.email.lower().strip()
+    email_idx = blind_index(normalized_email, context="email")
+    user = await db.scalar(
+        select(AuthUser).where(
+            or_(AuthUser.email_hash == email_idx, AuthUser.email == normalized_email)
+        )
+    )
+    if not user or not await verify_password_async(
+        body.password, user.password_hash or ""
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
@@ -122,7 +156,7 @@ async def sign_in(
     token = create_access_token(
         {
             "id": str(user.user_id),
-            "email": user.email,
+            "email": user.decrypted_email,
             "name": user.name,
             "image": user.image,
         }

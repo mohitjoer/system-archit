@@ -55,12 +55,31 @@ export default function NotificationBell() {
   }, []);
 
   useEffect(() => {
-    // Deferred so the first fetch does not setState synchronously in the effect body.
-    const first = setTimeout(load, 0);
-    const id = setInterval(load, 60_000);
+    if (typeof EventSource === 'undefined') {
+      const first = setTimeout(load, 0);
+      return () => clearTimeout(first);
+    }
+
+    const es = new EventSource('/api/notifications/stream', { withCredentials: true });
+    const onNotifications = (event: MessageEvent) => {
+      try {
+        const json = JSON.parse(event.data);
+        if (json.success) {
+          setItems(json.data ?? []);
+          setUnread(json.unreadCount ?? 0);
+        }
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    };
+    es.addEventListener('notifications', onNotifications);
+    es.onerror = () => {
+      // Browser EventSource retries automatically; silent to keep header clean.
+    };
+
     return () => {
-      clearTimeout(first);
-      clearInterval(id);
+      es.removeEventListener('notifications', onNotifications);
+      es.close();
     };
   }, [load]);
 

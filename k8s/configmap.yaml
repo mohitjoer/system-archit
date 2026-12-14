@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: freelancebase-config
+  namespace: freelancebase
+data:
+  BACKEND_URL: "http://roll-backend-api.freelancebase.svc.cluster.local:8000"
+  REDIS_URL: "redis://redis.freelancebase.svc.cluster.local:6379/0"
+  DB_PGBOUNCER: "true"
+  DB_POOL_SIZE: "5"
+  DB_MAX_OVERFLOW: "5"
+  CACHE_MAX_TTL_SECONDS: "60"
+  FRONTEND_ORIGINS: "https://freelancebase.example.com,http://localhost,http://localhost:3000"
+  COOKIE_SECURE: "true"
+  AUTH_RATE_LIMIT_PER_MINUTE: "60"

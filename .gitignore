@@ -46,10 +46,11 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (templates are tracked at any depth)
+# env & secret files (templates are tracked at any depth)
 .env*
 !.env.example
 !*/.env.example
+k8s/secret.yaml
 
 # local databases
 *.db

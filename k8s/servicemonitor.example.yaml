@@ -1,0 +1,56 @@
+# Optional ServiceMonitor resources for clusters with Prometheus Operator installed.
+# Apply separately: kubectl apply -f k8s/servicemonitor.example.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: roll-backend-api
+  namespace: freelancebase
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: roll-backend-api
+  namespaceSelector:
+    matchNames: ["freelancebase"]
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: roll-backend-ws
+  namespace: freelancebase
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: roll-backend-ws
+  namespaceSelector:
+    matchNames: ["freelancebase"]
+  endpoints:
+    - port: ws
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: freelancebase-exporters
+  namespace: freelancebase
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: ["postgres-exporter", "redis-exporter"]
+  namespaceSelector:
+    matchNames: ["freelancebase"]
+  endpoints:
+    - port: metrics
+      interval: 15s

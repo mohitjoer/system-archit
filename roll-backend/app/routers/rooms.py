@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db, get_session_maker
+from app.core.encryption import encrypt_field
 from app.core.security import (
     get_current_user_id,
     issue_room_token,
@@ -72,7 +73,7 @@ async def create_room_message(
         room_id=room_id,
         sender_id=access["userId"],
         role=access["role"],
-        message=text,
+        message=encrypt_field(text, aad=f"room:{room_id}"),
         timestamp=datetime.now(timezone.utc),
     )
     db.add(message)
@@ -129,7 +130,7 @@ async def room_websocket(websocket: WebSocket, room_id: str) -> None:
                 room_id=room_id,
                 sender_id=claims["userId"],
                 role=claims["role"],
-                message=text,
+                message=encrypt_field(text, aad=f"room:{room_id}"),
                 timestamp=timestamp,
             )
             session_maker = get_session_maker()

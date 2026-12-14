@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db import get_db
+from app.core.cache import cache
+from app.core.config import get_settings
+from app.core.db import get_db, get_read_db
+from app.core.encryption import encrypt_field
 from app.core.security import get_current_user
-from app.models.tables import Job, Report, UserData
+from app.models.tables import AuthUser, Job, Notification, Proposal, Report, UserData
 from app.schemas.user import EditUserRequest, RegisterUserRequest, ReportUserRequest
 from app.services.jobs_service import get_profile_projects
 
@@ -85,21 +88,30 @@ async def register_user(
 
     db.add(doc)
     await db.commit()
+    await cache.bump_version("sitemap")
+    await cache.delete(f"profile:{user_id}", f"user:me:{user_id}", f"dashboard:{user_id}")
     return {"success": True}
 
 
 @router.get("/api/user/me")
 async def get_me(
     current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_read_db),
 ) -> dict:
     user_id = _current_user_id(current_user)
     if not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
-    user = await db.scalar(select(UserData).where(UserData.user_id == user_id))
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    return {"success": True, "data": user.to_api_dict()}
+    settings = get_settings()
+
+    async def _load() -> dict:
+        user = await db.scalar(select(UserData).where(UserData.user_id == user_id))
+        if not user:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        return {"success": True, "data": user.to_api_dict()}
+
+    return await cache.coalesce(
+        f"user:me:{user_id}", _load, settings.cache_ttl_profile_seconds
+    )
 
 
 @router.patch("/api/user/edit")
@@ -151,6 +163,7 @@ async def edit_user(
         setattr(user, field_map[key], value)
 
     await db.commit()
+    await cache.delete(f"profile:{user_id}", f"user:me:{user_id}", f"dashboard:{user_id}")
     return {"success": True, "message": "Profile updated successfully"}
 
 
@@ -215,13 +228,22 @@ async def get_client_jobs(
 @router.get("/api/profile/{userid}")
 async def get_profile(
     userid: str,
-    db: AsyncSession = Depends(get_db),
+    response: Response,
+    db: AsyncSession = Depends(get_read_db),
 ) -> dict:
-    user = await db.scalar(select(UserData).where(UserData.user_id == userid))
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    projects = await get_profile_projects(db, userid, user.role or "")
-    return {"success": True, "user": user.to_api_dict(), "projects": projects}
+    settings = get_settings()
+
+    async def _load() -> dict:
+        user = await db.scalar(select(UserData).where(UserData.user_id == userid))
+        if not user:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        projects = await get_profile_projects(db, userid, user.role or "")
+        return {"success": True, "user": user.to_api_dict(), "projects": projects}
+
+    response.headers["Cache-Control"] = "public, max-age=30, s-maxage=60, stale-while-revalidate=300"
+    return await cache.coalesce(
+        f"profile:{userid}", _load, settings.cache_ttl_profile_seconds
+    )
 
 
 @router.post("/api/user/report")
@@ -243,11 +265,28 @@ async def report_user(
             detail="reportedId, reason, and jobId are required",
         )
 
+    job = await db.scalar(select(Job).where(Job.job_id == body.jobId))
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job not found",
+        )
+    if (
+        reporter_id != job.client_id
+        and reporter_id != job.freelancer_id
+        and body.reportedId != job.client_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: not authorized to report on this job",
+        )
+
+    report_id = str(uuid4())
     report = Report(
-        report_id=str(uuid4()),
+        report_id=report_id,
         reporter_id=reporter_id,
         reported_id=body.reportedId,
-        reason=body.reason,
+        reason=encrypt_field(body.reason, aad=f"report:{report_id}"),
         job_id=body.jobId,
     )
     db.add(report)
@@ -261,9 +300,124 @@ async def report_user(
             detail="This job has already been reported",
         )
 
-    job = await db.scalar(select(Job).where(Job.job_id == body.jobId))
-    if job:
-        job.status = "cancelled"
+    job.status = "cancelled"
 
     await db.commit()
+    await cache.bump_version("open_jobs")
+    await cache.bump_version("sitemap")
+    await cache.delete(
+        f"job:{body.jobId}",
+        f"job:meta:{body.jobId}",
+        f"dashboard:{job.client_id}",
+        f"profile:{job.client_id}",
+    )
+    if job.freelancer_id:
+        await cache.delete(f"dashboard:{job.freelancer_id}", f"profile:{job.freelancer_id}")
     return {"success": True, "message": "Report submitted and job cancelled"}
+
+
+@router.get("/api/user/export")
+async def export_user_data(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Data portability export of the authenticated user's records (excluding secrets)."""
+    user_id = _current_user_id(current_user)
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+    auth_user = await db.scalar(select(AuthUser).where(AuthUser.user_id == user_id))
+    profile = await db.scalar(select(UserData).where(UserData.user_id == user_id))
+    jobs = list(
+        (
+            await db.execute(
+                select(Job).where(
+                    or_(Job.client_id == user_id, Job.freelancer_id == user_id)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    proposals = list(
+        (
+            await db.execute(
+                select(Proposal).where(Proposal.freelancer_id == user_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    notifications = list(
+        (
+            await db.execute(
+                select(Notification).where(Notification.user_id == user_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    reports = list(
+        (
+            await db.execute(
+                select(Report).where(Report.reporter_id == user_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    return {
+        "success": True,
+        "data": {
+            "account": {
+                "userId": user_id,
+                "email": auth_user.decrypted_email if auth_user else current_user.get("email"),
+                "name": auth_user.name if auth_user else current_user.get("name"),
+                "createdAt": auth_user.created_at.isoformat() if auth_user and auth_user.created_at else None,
+            },
+            "profile": profile.to_api_dict() if profile else None,
+            "jobs": [j.to_api_dict() for j in jobs],
+            "proposals": [p.to_api_dict() for p in proposals],
+            "notifications": [n.to_api_dict() for n in notifications],
+            "reportsFiled": [
+                {
+                    "reportId": r.report_id,
+                    "jobId": r.job_id,
+                    "reportedId": r.reported_id,
+                    "reason": r.decrypted_reason,
+                    "timestamp": r.timestamp.isoformat() if r.timestamp else None,
+                }
+                for r in reports
+            ],
+        },
+    }
+
+
+@router.delete("/api/user/me")
+async def delete_my_account(
+    response: Response,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Erase the authenticated user's account, profile PII, and notifications."""
+    user_id = _current_user_id(current_user)
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+    await db.execute(delete(Notification).where(Notification.user_id == user_id))
+    await db.execute(delete(UserData).where(UserData.user_id == user_id))
+    await db.execute(delete(AuthUser).where(AuthUser.user_id == user_id))
+    await db.commit()
+
+    await cache.bump_version("sitemap")
+    await cache.delete(
+        f"profile:{user_id}",
+        f"user:me:{user_id}",
+        f"dashboard:{user_id}",
+        f"notif:{user_id}",
+    )
+
+    settings = get_settings()
+    response.delete_cookie(key=settings.cookie_name, path="/")
+    return {"success": True, "message": "Account and personal data deleted"}

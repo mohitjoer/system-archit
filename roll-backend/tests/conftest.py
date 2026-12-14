@@ -19,7 +19,9 @@ from sqlalchemy.ext.asyncio import (
 )
 
 import app.core.db as app_db
-from app.core.db import Base, get_db
+from app.core.cache import cache
+from app.core.db import Base, get_db, get_read_db
+from app.core.security import auth_rate_limiter
 from app.main import app
 
 
@@ -39,9 +41,11 @@ async def test_db(tmp_path, monkeypatch):
         expire_on_commit=False,
     )
 
-    # Patch the module globals used by REST deps and WebSocket handlers.
+    # Patch the module globals used by REST deps, SSE streams, and WebSocket handlers.
     monkeypatch.setattr(app_db, "engine", engine)
     monkeypatch.setattr(app_db, "async_session_maker", session_maker)
+    monkeypatch.setattr(app_db, "read_engine", engine)
+    monkeypatch.setattr(app_db, "read_session_maker", session_maker)
     # Also set underscored names if present / for forward-compat with the spec.
     if hasattr(app_db, "_engine"):
         monkeypatch.setattr(app_db, "_engine", engine)
@@ -53,14 +57,19 @@ async def test_db(tmp_path, monkeypatch):
             yield session
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_read_db] = override_get_db
 
     # Create schema on the test engine.
+    auth_rate_limiter.reset()
+    await cache.clear()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
     try:
         yield {"engine": engine, "session_maker": session_maker, "db_path": db_path}
     finally:
+        await cache.clear()
+        auth_rate_limiter.reset()
         app.dependency_overrides.clear()
         # Ensure engine is disposed (lifespan may have already disposed it; that's ok).
         try:

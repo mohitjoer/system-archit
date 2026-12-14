@@ -10,7 +10,12 @@ import MessageList from "./MessageList";
 import type { Message, ChatMessageEvent } from "./types";
 
 function getWsBase(): string {
-  const base = process.env.NEXT_PUBLIC_WS_URL || process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+  const explicit = process.env.NEXT_PUBLIC_WS_URL || process.env.NEXT_PUBLIC_API_URL;
+  const fallback =
+    typeof window !== "undefined" && window.location.port !== "3000"
+      ? window.location.origin
+      : "http://localhost:8000";
+  const base = explicit || fallback;
   return base.replace(/^https:\/\//, "wss://").replace(/^http:\/\//, "ws://").replace(/\/$/, "");
 }
 

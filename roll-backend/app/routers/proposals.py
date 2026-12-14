@@ -4,8 +4,10 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import cache
 from app.core.db import get_db
 from app.core.security import get_current_user_id
 from app.models.tables import Job, Notification, Proposal, UserData, utc_now
@@ -81,8 +83,24 @@ async def create_proposal(
         )
     )
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="You have already submitted a proposal for this job",
+        ) from exc
     await db.refresh(proposal)
+    await cache.bump_version("open_jobs")
+    await cache.delete(
+        f"job:{job_id}",
+        f"dashboard:{user_id}",
+        f"profile:{user_id}",
+        f"user:me:{user_id}",
+        f"notif:{job.client_id}",
+    )
+    await cache.publish_notification(job.client_id)
 
     return {
         "success": True,
@@ -101,7 +119,7 @@ async def check_proposal(
     if not jobId:
         raise HTTPException(status_code=400, detail="jobId is required")
 
-    await _get_open_job_or_400(db, jobId)
+    job = await _get_open_job_or_400(db, jobId)
 
     existing = await db.scalar(
         select(Proposal).where(
@@ -210,7 +228,7 @@ async def update_proposal(
     if not jobId:
         raise HTTPException(status_code=400, detail="jobId is required")
 
-    await _get_open_job_or_400(db, jobId)
+    job = await _get_open_job_or_400(db, jobId)
 
     proposal = await db.scalar(
         select(Proposal).where(
@@ -228,6 +246,11 @@ async def update_proposal(
 
     await db.commit()
     await db.refresh(proposal)
+    await cache.delete(
+        f"job:{jobId}",
+        f"dashboard:{user_id}",
+        f"dashboard:{job.client_id}",
+    )
 
     return {"success": True, "proposal": proposal.to_api_dict()}
 
@@ -243,7 +266,7 @@ async def delete_proposal(
     if not jobId:
         raise HTTPException(status_code=400, detail="jobId is required")
 
-    await _get_open_job_or_400(db, jobId)
+    job = await _get_open_job_or_400(db, jobId)
 
     proposal = await db.scalar(
         select(Proposal).where(
@@ -266,6 +289,13 @@ async def delete_proposal(
         job.proposals = [pid for pid in list(job.proposals or []) if pid != proposal_id]
 
     await db.commit()
+    await cache.bump_version("open_jobs")
+    await cache.delete(
+        f"job:{jobId}",
+        f"dashboard:{user_id}",
+        f"profile:{user_id}",
+        f"user:me:{user_id}",
+    )
 
     return {"success": True, "message": "Proposal deleted successfully"}
 
@@ -284,7 +314,11 @@ async def action_proposal(
     if action not in ("accept", "reject"):
         raise HTTPException(status_code=400, detail="Invalid action")
 
-    job = await db.scalar(select(Job).where(Job.job_id == jobId, Job.client_id == user_id))
+    job = await db.scalar(
+        select(Job)
+        .where(Job.job_id == jobId, Job.client_id == user_id)
+        .with_for_update()
+    )
     if not job:
         # Spec: "Find job {jobId, clientId: user_id} -> 403 if not found/unauthorized."
         raise HTTPException(status_code=403, detail="Forbidden")
@@ -301,7 +335,9 @@ async def action_proposal(
         raise HTTPException(status_code=400, detail="Job is not open for proposals")
 
     proposal = await db.scalar(
-        select(Proposal).where(Proposal.proposal_id == proposal_id, Proposal.job_id == jobId)
+        select(Proposal)
+        .where(Proposal.proposal_id == proposal_id, Proposal.job_id == jobId)
+        .with_for_update()
     )
     if not proposal:
         raise HTTPException(status_code=404, detail="Proposal not found")
@@ -316,11 +352,21 @@ async def action_proposal(
         job.budget = proposal.proposed_amount
         job.started_at = now
 
-        client = await db.get(UserData, user_id)
+        client = await db.scalar(
+            select(UserData).where(UserData.user_id == user_id).with_for_update()
+        )
         if client:
             client.jobs_in_progress = list(dict.fromkeys(list(client.jobs_in_progress or []) + [jobId]))
 
-        freelancer = await db.get(UserData, freelancer_id) if freelancer_id else None
+        freelancer = (
+            await db.scalar(
+                select(UserData)
+                .where(UserData.user_id == freelancer_id)
+                .with_for_update()
+            )
+            if freelancer_id
+            else None
+        )
         if freelancer:
             freelancer.jobs_in_progress = list(
                 dict.fromkeys(list(freelancer.jobs_in_progress or []) + [jobId])
@@ -329,11 +375,13 @@ async def action_proposal(
         proposal.status = "accepted"
 
         others_result = await db.scalars(
-            select(Proposal).where(
+            select(Proposal)
+            .where(
                 Proposal.job_id == jobId,
                 Proposal.proposal_id != proposal_id,
                 Proposal.status == "pending",
             )
+            .with_for_update()
         )
         other_proposals = list(others_result.all())
         for other in other_proposals:
@@ -384,5 +432,26 @@ async def action_proposal(
         )
 
     await db.commit()
+    await cache.bump_version("open_jobs")
+    await cache.bump_version("sitemap")
+    keys = [
+        f"job:{jobId}",
+        f"job:meta:{jobId}",
+        f"dashboard:{user_id}",
+        f"profile:{user_id}",
+        f"user:me:{user_id}",
+        f"dashboard:{proposal.freelancer_id}",
+        f"profile:{proposal.freelancer_id}",
+        f"user:me:{proposal.freelancer_id}",
+        f"notif:{proposal.freelancer_id}",
+    ]
+    if action == "accept":
+        for other in other_proposals:
+            keys.extend([f"dashboard:{other.freelancer_id}", f"notif:{other.freelancer_id}"])
+    await cache.delete(*keys)
+    await cache.publish_notification(proposal.freelancer_id)
+    if action == "accept":
+        for other in other_proposals:
+            await cache.publish_notification(other.freelancer_id)
 
     return {"success": True, "message": f"Proposal {action}ed successfully."}

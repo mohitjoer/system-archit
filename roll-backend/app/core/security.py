@@ -1,6 +1,9 @@
-"""Password, session JWT, and room token helpers."""
+"""Password, session JWT, room token, and rate-limiting helpers."""
 
+import asyncio
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+import time
 from typing import TypedDict
 
 import bcrypt
@@ -28,6 +31,45 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
+async def hash_password_async(password: str) -> str:
+    """Offload CPU-heavy bcrypt hashing from the asyncio event loop."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, password_hash: str) -> bool:
+    """Offload CPU-heavy bcrypt verification from the asyncio event loop."""
+    return await asyncio.to_thread(verify_password, password, password_hash)
+
+
+class SlidingWindowRateLimiter:
+    """Per-key sliding-window rate limiter (60s window)."""
+
+    def __init__(self) -> None:
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str, limit: int, window_seconds: float = 60.0) -> None:
+        if limit <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        bucket = self._hits[key]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests. Please try again shortly.",
+                headers={"Retry-After": str(int(window_seconds))},
+            )
+        bucket.append(now)
+
+    def reset(self) -> None:
+        self._hits.clear()
+
+
+auth_rate_limiter = SlidingWindowRateLimiter()
+
+
 def create_access_token(user: dict) -> str:
     settings = get_settings()
     now = datetime.now(timezone.utc)
@@ -38,13 +80,17 @@ def create_access_token(user: dict) -> str:
         "exp": now + timedelta(minutes=settings.access_token_expire_minutes),
         "type": "access",
     }
-    return jwt.encode(claims, settings.effective_jwt_secret, algorithm=settings.jwt_algorithm)
+    return jwt.encode(
+        claims, settings.effective_jwt_secret, algorithm=settings.jwt_algorithm
+    )
 
 
 def decode_access_token(token: str) -> dict | None:
     settings = get_settings()
     try:
-        claims = jwt.decode(token, settings.effective_jwt_secret, algorithms=[settings.jwt_algorithm])
+        claims = jwt.decode(
+            token, settings.effective_jwt_secret, algorithms=[settings.jwt_algorithm]
+        )
         if claims.get("type") != "access":
             return None
         user_id = claims.get("id") or claims.get("sub")
@@ -105,7 +151,9 @@ def verify_room_token(token: str | None) -> dict | None:
         return None
     settings = get_settings()
     try:
-        claims = jwt.decode(token, settings.effective_jwt_secret, algorithms=[settings.jwt_algorithm])
+        claims = jwt.decode(
+            token, settings.effective_jwt_secret, algorithms=[settings.jwt_algorithm]
+        )
         if (
             claims.get("type") != "room"
             or claims.get("role") not in ("client", "freelancer")
@@ -116,4 +164,3 @@ def verify_room_token(token: str | None) -> dict | None:
         return {key: claims[key] for key in ("userId", "role", "roomId", "exp")}
     except (jwt.PyJWTError, ValueError, TypeError, KeyError):
         return None
-

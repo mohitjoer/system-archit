@@ -1,5 +1,7 @@
 import type { MetadataRoute } from "next";
-import { backendFetch } from "@/lib/backend";
+import { BACKEND_URL } from "@/lib/backend";
+
+export const revalidate = 60;
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const baseUrl = "https://freelancebase.com";
@@ -44,7 +46,10 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   ];
 
   try {
-    const res = await backendFetch("/api/sitemap-data");
+    // Public endpoint without cookies() so /sitemap.xml is static/ISR & Edge CDN-cacheable.
+    const res = await fetch(`${BACKEND_URL}/api/sitemap-data`, {
+      next: { revalidate: 60 },
+    });
     if (!res.ok) throw new Error(`Sitemap data request failed (${res.status})`);
 
     const data = await res.json();

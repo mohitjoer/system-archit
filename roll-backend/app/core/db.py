@@ -1,10 +1,12 @@
-"""Async SQLAlchemy engine, session helpers, and schema initialization."""
+"""Async SQLAlchemy engines (primary + optional read replica), pools, and schema init."""
 
 from collections.abc import AsyncIterator
 from importlib import import_module
 
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -12,28 +14,51 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import StaticPool
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 
 
 class Base(DeclarativeBase):
     """Base class for all SQLAlchemy ORM tables."""
 
 
+def _build_engine(db_url: str, settings: Settings) -> AsyncEngine:
+    options: dict[str, object] = {"echo": settings.sql_echo}
+    parsed = make_url(db_url)
+    if parsed.drivername.startswith("sqlite+"):
+        options["connect_args"] = {"check_same_thread": False}
+        if parsed.database in (None, "", ":memory:"):
+            options["poolclass"] = StaticPool
+    else:
+        options["pool_size"] = settings.db_pool_size
+        options["max_overflow"] = settings.db_max_overflow
+        options["pool_recycle"] = settings.db_pool_recycle
+        options["pool_pre_ping"] = True
+        if settings.db_pgbouncer and "asyncpg" in parsed.drivername:
+            options["connect_args"] = {"statement_cache_size": 0}
+    return create_async_engine(db_url, **options)
+
+
 settings = get_settings()
 database_url = settings.normalized_database_url
-engine_options: dict[str, object] = {"echo": settings.sql_echo}
-url = make_url(database_url)
-if url.drivername.startswith("sqlite+"):
-    engine_options["connect_args"] = {"check_same_thread": False}
-    if url.database in (None, "", ":memory:"):
-        engine_options["poolclass"] = StaticPool
+read_database_url = settings.normalized_read_database_url
 
-engine = create_async_engine(database_url, **engine_options)
+engine = _build_engine(database_url, settings)
 async_session_maker = async_sessionmaker(
     engine,
     class_=AsyncSession,
     expire_on_commit=False,
 )
+
+if read_database_url != database_url:
+    read_engine = _build_engine(read_database_url, settings)
+    read_session_maker = async_sessionmaker(
+        read_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+else:
+    read_engine = engine
+    read_session_maker = async_session_maker
 
 
 def get_session_maker() -> async_sessionmaker[AsyncSession]:
@@ -42,18 +67,43 @@ def get_session_maker() -> async_sessionmaker[AsyncSession]:
 
 
 async def init_db() -> None:
-    """Import every model and create missing tables in the configured database."""
+    """Import every model and create missing tables + pg_trgm search indexes."""
     import_module("app.models.tables")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        if connection.dialect.name == "postgresql":
+            await connection.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+            await connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_jobs_title_trgm ON jobs USING gin (title gin_trgm_ops)"
+                )
+            )
+            await connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_jobs_desc_trgm ON jobs USING gin (description gin_trgm_ops)"
+                )
+            )
+            await connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_jobs_cat_trgm ON jobs USING gin (category gin_trgm_ops)"
+                )
+            )
 
 
 async def close_db() -> None:
-    """Dispose the async engine and its connection pool."""
+    """Dispose the async engines and their connection pools."""
+    if read_engine is not engine:
+        await read_engine.dispose()
     await engine.dispose()
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:
-    """Yield a request-scoped async session."""
+    """Yield a primary read/write async session."""
     async with async_session_maker() as session:
+        yield session
+
+
+async def get_read_db() -> AsyncIterator[AsyncSession]:
+    """Yield a read-replica async session (falls back to primary when unconfigured)."""
+    async with read_session_maker() as session:
         yield session
