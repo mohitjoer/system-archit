@@ -1,0 +1,57 @@
+# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+
+# dependencies (apply at any depth, e.g. main-frontend/node_modules)
+node_modules/
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# testing / coverage
+coverage/
+.coverage
+htmlcov/
+
+# next.js / build output (apply inside main-frontend/ too)
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+next-env.d.ts
+.vercel
+
+# Python / FastAPI / uv / pytest (apply inside roll-backend/ too)
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# misc
+.DS_Store
+*.pem
+.agents/
+
+# debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# env files (templates are tracked at any depth)
+.env*
+!.env.example
+!*/.env.example
+
+# local databases
+*.db
+*.sqlite
+*.sqlite3
